@@ -37,7 +37,8 @@ def _get(service, url, retries=1, **kwargs):
             r.raise_for_status()
             return r
         except requests.RequestException as exc:
-            log.warning("%s request failed (attempt %d): %s", service, attempt + 1, exc)
+            body = (getattr(getattr(exc, "response", None), "text", "") or "")[:200]
+            log.warning("%s request failed (attempt %d): %s %s", service, attempt + 1, exc, body)
     raise ServiceError(service)
 
 

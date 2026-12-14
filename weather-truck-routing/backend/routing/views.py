@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import requests
+from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
@@ -72,3 +73,21 @@ def heatmap(data):
 @csrf_exempt
 def health(request):
     return JsonResponse({"ok": True})
+
+
+def diag(request):
+    """Shows what each outside service answers to this server. Handy when a host is being blocked."""
+    probes = {
+        "weather": ("https://api.open-meteo.com/v1/forecast",
+                    {"latitude": "41.14", "longitude": "-104.82", "hourly": "wind_speed_10m", "forecast_days": 1}),
+        "routing": ("https://router.project-osrm.org/route/v1/driving/-104.82,41.14;-111.89,40.76", {"overview": "false"}),
+        "geocoding": ("https://nominatim.openstreetmap.org/search", {"q": "Cheyenne, WY", "format": "json", "limit": 1}),
+    }
+    out = {}
+    for name, (url, params) in probes.items():
+        try:
+            r = requests.get(url, params=params, headers={"User-Agent": settings.NOMINATIM_USER_AGENT}, timeout=15)
+            out[name] = {"status": r.status_code, "body": r.text[:200]}
+        except requests.RequestException as exc:
+            out[name] = {"error": str(exc)}
+    return JsonResponse(out)
