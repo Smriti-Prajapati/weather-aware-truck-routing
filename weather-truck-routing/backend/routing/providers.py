@@ -1,0 +1,143 @@
+"""Thin wrappers over the free third-party APIs: Nominatim, OSRM, Open-Meteo."""
+import hashlib
+import math
+from datetime import datetime, timezone
+
+import requests
+from django.conf import settings
+from django.core.cache import cache
+
+TIMEOUT = 20
+
+
+class PlanError(Exception):
+    pass
+
+
+def geocode(query):
+    key = "geo:" + hashlib.md5(query.lower().encode()).hexdigest()
+    hit = cache.get(key)
+    if hit:
+        return hit
+    r = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={"q": query, "format": "json", "limit": 1, "countrycodes": "us,ca,mx"},
+        headers={"User-Agent": settings.NOMINATIM_USER_AGENT},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    data = r.json()
+    if not data:
+        raise PlanError(f"Couldn't find a location for '{query}'.")
+    res = {"lat": float(data[0]["lat"]), "lon": float(data[0]["lon"]), "name": data[0]["display_name"]}
+    cache.set(key, res, 86400)
+    return res
+
+
+def _osrm(points, alternatives=False):
+    path = ";".join(f"{lon},{lat}" for lat, lon in points)
+    r = requests.get(
+        f"https://router.project-osrm.org/route/v1/driving/{path}",
+        params={"alternatives": 3 if alternatives else "false", "overview": "full", "geometries": "geojson", "steps": "false"},
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    body = r.json()
+    if body.get("code") != "Ok":
+        return []
+    return [
+        {
+            "coords": [(lat, lon) for lon, lat in rt["geometry"]["coordinates"]],
+            "miles": rt["distance"] / 1609.344,
+            "duration_s": rt["duration"],
+            "kind": "alternative" if alternatives else "detour",
+        }
+        for rt in body.get("routes", [])
+    ]
+
+
+def _is_duplicate(rt, others):
+    return any(
+        abs(rt["miles"] - o["miles"]) / o["miles"] < 0.02 and abs(rt["duration_s"] - o["duration_s"]) / o["duration_s"] < 0.02
+        for o in others
+    )
+
+
+def _detours(o, d, existing, needed):
+    """OSRM often returns fewer than 3 alternatives. Route via points pushed to either side of
+    the straight line between the endpoints to get distinct options, dropping duplicates and
+    silly detours (over 1.6x the shortest route)."""
+    mid_lat, mid_lon = (o["lat"] + d["lat"]) / 2, (o["lon"] + d["lon"]) / 2
+    dy, dx = d["lat"] - o["lat"], d["lon"] - o["lon"]
+    norm = math.hypot(dx, dy) or 1.0
+    px, py = -dy / norm, dx / norm  # unit vector perpendicular to the trip direction
+    shortest = min(r["miles"] for r in existing)
+    found = []
+    for scale in (0.10, -0.10, 0.20, -0.20):
+        if len(found) >= needed:
+            break
+        via = (mid_lat + py * norm * scale, mid_lon + px * norm * scale)
+        try:
+            cands = _osrm([(o["lat"], o["lon"]), via, (d["lat"], d["lon"])])
+        except requests.RequestException:
+            continue
+        if cands and cands[0]["miles"] <= shortest * 1.6 and not _is_duplicate(cands[0], existing + found):
+            found.append(cands[0])
+    return found
+
+
+def fetch_routes(o, d, limit=3):
+    """Up to `limit` distinct driving routes, as dicts with (lat, lon) coords."""
+    routes = _osrm([(o["lat"], o["lon"]), (d["lat"], d["lon"])], alternatives=True)
+    if not routes:
+        raise PlanError("No drivable route found between those locations.")
+    if len(routes) < limit:
+        routes += _detours(o, d, routes, limit - len(routes))
+    return routes[:limit]
+
+
+_HOURLY = "wind_speed_10m,rain,snowfall"
+
+
+def _store(item):
+    h = item["hourly"]
+    t0 = datetime.fromisoformat(h["time"][0]).replace(tzinfo=timezone.utc)
+    clean = lambda xs: [x or 0.0 for x in xs]
+    return {"t0": t0, "wind": clean(h["wind_speed_10m"]), "rain": clean(h["rain"]), "snow": clean(h["snowfall"])}
+
+
+def fetch_hourly(points):
+    """Hourly forecasts for (lat, lon) points, aligned with the input list. Cached ~30 min."""
+    keys = [f"wx:{lat:.2f},{lon:.2f}" for lat, lon in points]
+    found = cache.get_many(set(keys))
+    missing = list({k: p for k, p in zip(keys, points) if k not in found}.items())
+    for i in range(0, len(missing), 50):
+        chunk = missing[i : i + 50]
+        r = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": ",".join(f"{p[0]:.2f}" for _, p in chunk),
+                "longitude": ",".join(f"{p[1]:.2f}" for _, p in chunk),
+                "hourly": _HOURLY,
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
+                "forecast_days": 7,
+                "timezone": "GMT",
+            },
+            timeout=TIMEOUT,
+        )
+        r.raise_for_status()
+        body = r.json()
+        items = body if isinstance(body, list) else [body]
+        for (k, _), item in zip(chunk, items):
+            found[k] = _store(item)
+            cache.set(k, found[k], 1800)
+    return [found[k] for k in keys]
+
+
+def weather_at(series, when):
+    """(wind, rain, snow, in_forecast_range) for a UTC datetime."""
+    idx = round((when - series["t0"]).total_seconds() / 3600)
+    ok = 0 <= idx < len(series["wind"])
+    idx = min(max(idx, 0), len(series["wind"]) - 1)
+    return series["wind"][idx], series["rain"][idx], series["snow"][idx], ok
