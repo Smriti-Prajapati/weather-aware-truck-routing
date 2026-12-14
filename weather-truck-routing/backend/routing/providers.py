@@ -1,6 +1,8 @@
 """Thin wrappers over the free third-party APIs: Nominatim, OSRM, Open-Meteo."""
 import hashlib
+import logging
 import math
+import time
 from datetime import datetime, timezone
 
 import requests
@@ -8,10 +10,62 @@ from django.conf import settings
 from django.core.cache import cache
 
 TIMEOUT = 20
+log = logging.getLogger(__name__)
 
 
 class PlanError(Exception):
     pass
+
+
+class ServiceError(Exception):
+    """An outside service (geocoding, routing, weather) failed or refused the request."""
+
+    def __init__(self, service):
+        super().__init__(f"The {service} service is unavailable right now. Please try again in a moment.")
+        self.service = service
+
+
+def _get(service, url, retries=1, **kwargs):
+    """GET with a short retry on rate limits / gateway errors. Logs the cause for debugging."""
+    for attempt in range(retries + 1):
+        try:
+            r = requests.get(url, timeout=TIMEOUT, **kwargs)
+            if getattr(r, "status_code", 200) in (429, 502, 503, 504) and attempt < retries:
+                log.warning("%s returned %s, retrying", service, r.status_code)
+                time.sleep(1.5)
+                continue
+            r.raise_for_status()
+            return r
+        except requests.RequestException as exc:
+            log.warning("%s request failed (attempt %d): %s", service, attempt + 1, exc)
+    raise ServiceError(service)
+
+
+def _nominatim(query):
+    try:
+        r = _get(
+            "geocoding",
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": query, "format": "json", "limit": 1, "countrycodes": "us,ca,mx"},
+            headers={"User-Agent": settings.NOMINATIM_USER_AGENT},
+        )
+    except ServiceError:
+        return None  # fall back to Photon
+    data = r.json()
+    if not data:
+        return None
+    return {"lat": float(data[0]["lat"]), "lon": float(data[0]["lon"]), "name": data[0]["display_name"]}
+
+
+def _photon(query):
+    r = _get("geocoding", "https://photon.komoot.io/api/", params={"q": query, "limit": 1, "lang": "en"})
+    feats = r.json().get("features", [])
+    if not feats:
+        return None
+    lon, lat = feats[0]["geometry"]["coordinates"]
+    props = feats[0].get("properties", {})
+    name = ", ".join(x for x in (props.get("name"), props.get("state"), props.get("country")) if x)
+    return {"lat": float(lat), "lon": float(lon), "name": name or query}
 
 
 def geocode(query):
@@ -19,29 +73,20 @@ def geocode(query):
     hit = cache.get(key)
     if hit:
         return hit
-    r = requests.get(
-        "https://nominatim.openstreetmap.org/search",
-        params={"q": query, "format": "json", "limit": 1, "countrycodes": "us,ca,mx"},
-        headers={"User-Agent": settings.NOMINATIM_USER_AGENT},
-        timeout=TIMEOUT,
-    )
-    r.raise_for_status()
-    data = r.json()
-    if not data:
+    res = _nominatim(query) or _photon(query)
+    if not res:
         raise PlanError(f"Couldn't find a location for '{query}'.")
-    res = {"lat": float(data[0]["lat"]), "lon": float(data[0]["lon"]), "name": data[0]["display_name"]}
     cache.set(key, res, 86400)
     return res
 
 
 def _osrm(points, alternatives=False):
     path = ";".join(f"{lon},{lat}" for lat, lon in points)
-    r = requests.get(
+    r = _get(
+        "routing",
         f"https://router.project-osrm.org/route/v1/driving/{path}",
         params={"alternatives": 3 if alternatives else "false", "overview": "full", "geometries": "geojson", "steps": "false"},
-        timeout=TIMEOUT,
     )
-    r.raise_for_status()
     body = r.json()
     if body.get("code") != "Ok":
         return []
@@ -79,7 +124,7 @@ def _detours(o, d, existing, needed):
         via = (mid_lat + py * norm * scale, mid_lon + px * norm * scale)
         try:
             cands = _osrm([(o["lat"], o["lon"]), via, (d["lat"], d["lon"])])
-        except requests.RequestException:
+        except ServiceError:
             continue
         if cands and cands[0]["miles"] <= shortest * 1.6 and not _is_duplicate(cands[0], existing + found):
             found.append(cands[0])
@@ -113,8 +158,10 @@ def fetch_hourly(points):
     missing = list({k: p for k, p in zip(keys, points) if k not in found}.items())
     for i in range(0, len(missing), 50):
         chunk = missing[i : i + 50]
-        r = requests.get(
+        r = _get(
+            "weather",
             "https://api.open-meteo.com/v1/forecast",
+            retries=2,
             params={
                 "latitude": ",".join(f"{p[0]:.2f}" for _, p in chunk),
                 "longitude": ",".join(f"{p[1]:.2f}" for _, p in chunk),
@@ -124,9 +171,7 @@ def fetch_hourly(points):
                 "forecast_days": 7,
                 "timezone": "GMT",
             },
-            timeout=TIMEOUT,
         )
-        r.raise_for_status()
         body = r.json()
         items = body if isinstance(body, list) else [body]
         for (k, _), item in zip(chunk, items):

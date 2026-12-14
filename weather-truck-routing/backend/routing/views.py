@@ -32,6 +32,8 @@ def _guarded(fn):
             return JsonResponse({"error": f"Invalid input: {exc}"}, status=400)
         except providers.PlanError as exc:
             return JsonResponse({"error": str(exc)}, status=422)
+        except providers.ServiceError as exc:
+            return JsonResponse({"error": str(exc)}, status=502)
         except requests.RequestException:
             return JsonResponse({"error": "A routing or weather service is unavailable. Try again shortly."}, status=502)
 
