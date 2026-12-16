@@ -3,7 +3,8 @@ import hashlib
 import logging
 import math
 import time
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import requests
 from django.conf import settings
@@ -25,12 +26,13 @@ class ServiceError(Exception):
         self.service = service
 
 
-def _get(service, url, retries=1, **kwargs):
+def _get(service, url, retries=1, timeout=TIMEOUT, **kwargs):
     """GET with a short retry on rate limits / gateway errors. Logs the cause for debugging."""
     for attempt in range(retries + 1):
         try:
-            r = requests.get(url, timeout=TIMEOUT, **kwargs)
-            if getattr(r, "status_code", 200) in (429, 502, 503, 504) and attempt < retries:
+            r = requests.get(url, timeout=timeout, **kwargs)
+            daily = "Daily" in (getattr(r, "text", "") or "")[:300] if getattr(r, "status_code", 200) == 429 else False
+            if getattr(r, "status_code", 200) in (429, 502, 503, 504) and attempt < retries and not daily:
                 log.warning("%s returned %s, retrying", service, r.status_code)
                 time.sleep(1.5)
                 continue
@@ -152,32 +154,88 @@ def _store(item):
     return {"t0": t0, "wind": clean(h["wind_speed_10m"]), "rain": clean(h["rain"]), "snow": clean(h["snowfall"])}
 
 
+def _metno_series(lat, lon):
+    """Backup forecast from met.no, converted to the same hourly shape as the Open-Meteo data.
+
+    met.no gives wind in m/s and liquid-equivalent precipitation in mm, and does not separate
+    snow, so precipitation at or below 0.5 C is treated as snow at a 10:1 snow-to-water ratio.
+    """
+    r = _get(
+        "weather",
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+        retries=1,
+        timeout=10,
+        params={"lat": f"{lat:.4f}", "lon": f"{lon:.4f}"},
+        headers={"User-Agent": settings.NOMINATIM_USER_AGENT},
+    )
+    ts = r.json()["properties"]["timeseries"]
+    times = [datetime.fromisoformat(t["time"].replace("Z", "+00:00")) for t in ts]
+    t0 = times[0].replace(minute=0, second=0, microsecond=0)
+    wind, rain, snow = [], [], []
+    j = 0
+    for h in range(168):
+        when = t0 + timedelta(hours=h)
+        if when > times[-1]:
+            break
+        while j + 1 < len(times) and times[j + 1] <= when:
+            j += 1
+        data = ts[j]["data"]
+        details = data["instant"]["details"]
+        if "next_1_hours" in data:
+            mm = data["next_1_hours"]["details"].get("precipitation_amount", 0.0)
+        elif "next_6_hours" in data:
+            mm = data["next_6_hours"]["details"].get("precipitation_amount", 0.0) / 6
+        else:
+            mm = 0.0
+        wind.append(details.get("wind_speed", 0.0) * 2.23694)
+        if details.get("air_temperature", 5.0) <= 0.5:
+            rain.append(0.0)
+            snow.append(mm / 25.4 * 10)
+        else:
+            rain.append(mm / 25.4)
+            snow.append(0.0)
+    return {"t0": t0, "wind": wind, "rain": rain, "snow": snow}
+
+
 def fetch_hourly(points):
-    """Hourly forecasts for (lat, lon) points, aligned with the input list. Cached ~30 min."""
+    """Hourly forecasts for (lat, lon) points, aligned with the input list. Cached ~30 min.
+
+    Open-Meteo is the primary source. If it refuses or fails, met.no is used for those points.
+    """
     keys = [f"wx:{lat:.2f},{lon:.2f}" for lat, lon in points]
     found = cache.get_many(set(keys))
     missing = list({k: p for k, p in zip(keys, points) if k not in found}.items())
     for i in range(0, len(missing), 50):
         chunk = missing[i : i + 50]
-        r = _get(
-            "weather",
-            "https://api.open-meteo.com/v1/forecast",
-            retries=2,
-            params={
-                "latitude": ",".join(f"{p[0]:.2f}" for _, p in chunk),
-                "longitude": ",".join(f"{p[1]:.2f}" for _, p in chunk),
-                "hourly": _HOURLY,
-                "wind_speed_unit": "mph",
-                "precipitation_unit": "inch",
-                "forecast_days": 7,
-                "timezone": "GMT",
-            },
-        )
-        body = r.json()
-        items = body if isinstance(body, list) else [body]
-        for (k, _), item in zip(chunk, items):
-            found[k] = _store(item)
-            cache.set(k, found[k], 1800)
+        try:
+            if cache.get("openmeteo_down"):
+                raise ServiceError("weather")
+            r = _get(
+                "weather",
+                "https://api.open-meteo.com/v1/forecast",
+                retries=1,
+                timeout=10,
+                params={
+                    "latitude": ",".join(f"{p[0]:.2f}" for _, p in chunk),
+                    "longitude": ",".join(f"{p[1]:.2f}" for _, p in chunk),
+                    "hourly": _HOURLY,
+                    "wind_speed_unit": "mph",
+                    "precipitation_unit": "inch",
+                    "forecast_days": 7,
+                    "timezone": "GMT",
+                },
+            )
+            body = r.json()
+            items = body if isinstance(body, list) else [body]
+            series = [_store(item) for item in items]
+        except ServiceError:
+            cache.set("openmeteo_down", True, 900)  # skip it for 15 minutes
+            log.warning("Open-Meteo unavailable, falling back to met.no for %d points", len(chunk))
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                series = list(pool.map(lambda kp: _metno_series(*kp[1]), chunk))
+        for (k, _), s in zip(chunk, series):
+            found[k] = s
+            cache.set(k, s, 1800)
     return [found[k] for k in keys]
 
 

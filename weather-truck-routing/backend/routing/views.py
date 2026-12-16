@@ -82,12 +82,14 @@ def diag(request):
                     {"latitude": "41.14", "longitude": "-104.82", "hourly": "wind_speed_10m", "forecast_days": 1}),
         "routing": ("https://router.project-osrm.org/route/v1/driving/-104.82,41.14;-111.89,40.76", {"overview": "false"}),
         "geocoding": ("https://nominatim.openstreetmap.org/search", {"q": "Cheyenne, WY", "format": "json", "limit": 1}),
+        "backup_weather_metno": ("https://api.met.no/weatherapi/locationforecast/2.0/compact", {"lat": "41.1400", "lon": "-104.8200"}),
+        "backup_weather_nws": ("https://api.weather.gov/points/41.14,-104.82", {}),
     }
     out = {}
     for name, (url, params) in probes.items():
         try:
             r = requests.get(url, params=params, headers={"User-Agent": settings.NOMINATIM_USER_AGENT}, timeout=15)
-            out[name] = {"status": r.status_code, "body": r.text[:200]}
+            out[name] = {"status": r.status_code, "body": r.text[:150]}
         except requests.RequestException as exc:
             out[name] = {"error": str(exc)}
     return JsonResponse(out)
