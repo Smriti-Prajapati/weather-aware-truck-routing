@@ -2,8 +2,8 @@
 
 A web app that helps a truck driver pick the safest route between two places. You enter where you're going, when you leave and how heavy the load is. It finds three routes, checks the forecast along each one at the time the truck would actually be there, and recommends the route with the least dangerous weather.
 
-**Live app:** https://YOUR-APP.vercel.app
-**Walkthrough video:** https://www.loom.com/share/YOUR-VIDEO
+**Live app:** https://frontend-two-woad-44.vercel.app/
+
 
 Built with React (Vite, Leaflet) and Django.
 
